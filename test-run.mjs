@@ -1,9 +1,14 @@
 // Local test harness for the Undervisited Radar entry.
 //
-// For every case (ex1, p01..p12): copy the kit input into a temp dir, run
-// `node main.ts <in> <out>` twice, diff the two outputs byte-for-byte
-// (determinism), then run the kit checker on the first output. Prints a
-// pass/fail line per case plus a summary; exits 0 only when all pass.
+// For every case (ex1, p01..p12):
+//   1. copy the kit input into a fresh temp dir,
+//   2. run `node main.ts <in> <out>` twice and diff the two outputs
+//      byte-for-byte (determinism),
+//   3. run the kit checker on the first output against the reference,
+//   4. print one PASS/FAIL line and clean the temp dir up.
+// A case passes only when all three gates hold: both main runs exit 0, the
+// outputs are identical, and the checker exits 0. Exits 0 only when every
+// case passes.
 //
 // Node 26 quirk: a .ts file with ESM syntax under a package.json without
 // "type" is loaded through the CJS loader and the ESM-syntax retry fails,
@@ -48,7 +53,6 @@ const CASES = [
 const checkerScript = join(tmpdir(), `bot-radar-checker-${process.pid}.mts`);
 copyFileSync(CHECKER, checkerScript);
 
-let seq = 0;
 function runNode(script, args) {
   return spawnSync(process.execPath, [script, ...args], {
     encoding: "utf8",
@@ -56,12 +60,14 @@ function runNode(script, args) {
   });
 }
 
-const results = [];
-let slowestMainMs = 0;
-for (const id of CASES) {
+let seq = 0;
+
+// Runs one case end to end and returns its result row. `slowestMs` is the
+// slower of the two main runs; the summary reports the worst across cases.
+function runCase(id) {
+  seq += 1;
   const kitIn = join(KIT, "examples", "input", `${id}.in`);
   const kitRef = join(KIT, "examples", "reference", `${id}.out`);
-  seq += 1;
   const work = join(tmpdir(), `bot-radar-${id}-${seq}-${process.pid}`);
   const inDir = join(work, "in");
   const outA = join(work, "out-a");
@@ -78,8 +84,8 @@ for (const id of CASES) {
   const t1 = performance.now();
   const runB = runNode(mainScript, [inDir, outB]);
   const elapsedB = performance.now() - t1;
-  slowestMainMs = Math.max(slowestMainMs, elapsedA, elapsedB);
 
+  // Determinism gate: two identical runs must emit identical bytes.
   const fileA = join(outA, `${id}.out`);
   const fileB = join(outB, `${id}.out`);
   let deterministic = false;
@@ -101,9 +107,17 @@ for (const id of CASES) {
     runB.status === 0 &&
     deterministic &&
     check.status === 0;
-  results.push({ id, pass, determinismNote, checkerLine });
   rmSync(work, { recursive: true, force: true });
+  return {
+    id,
+    pass,
+    determinismNote,
+    checkerLine,
+    slowestMs: Math.max(elapsedA, elapsedB),
+  };
 }
+
+const results = CASES.map((id) => runCase(id));
 rmSync(checkerScript, { force: true });
 
 let failures = 0;
@@ -114,6 +128,7 @@ for (const row of results) {
   );
 }
 const detOk = results.filter((row) => row.determinismNote === "identical").length;
+const slowestMainMs = Math.max(0, ...results.map((row) => row.slowestMs));
 console.log(
   `SUMMARY ${results.length - failures}/${results.length} pass, determinism ${detOk}/${results.length} identical, slowest main run ${Math.round(slowestMainMs)}ms (cap 2000ms)`,
 );

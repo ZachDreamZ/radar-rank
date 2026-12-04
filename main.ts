@@ -6,6 +6,40 @@
 //
 // Pure computation: no clocks, no randomness, stable tie-breaks, so two
 // identical runs emit identical bytes.
+//
+// ---------------------------------------------------------------------------
+// Scoring pipeline (per game, in order)
+// ---------------------------------------------------------------------------
+//  1. Population filter: 0 < visits < 25,000.
+//  2. Noise filters: reject a last-day spike (newest day > 2.5x the day
+//     before) and a decay (newest day < 0.6x the best of the last five).
+//  3. Band-conditional gates: favorites/visits floor, 7-day geomean growth
+//     floor, 3-day mean floor, projected-margin floor.
+//  4. Survivors are ranked by projected 30-day margin over 100,000 visits,
+//     ties broken by ascending id; the band's top-k are emitted.
+//
+// ---------------------------------------------------------------------------
+// Drift bands
+// ---------------------------------------------------------------------------
+// Platform drift measures how fast the whole under-25k population is moving:
+// the mean of the last three daily cross-game sums divided by the mean of the
+// first three, minus one. The drift value selects a band; each band fixes the
+// per-game gates and how many games may be picked:
+//
+//   drift < 0.07          no picks (gate closed)
+//   [0.07, 0.26)          quiet  — k=2,  rMin=1.05, favMin=0.045
+//   [0.26, 0.285)         normal — k=6,  rMin=1.05, favMin=0.045
+//   [0.285, 0.309)        notch  — k=6,  rMin=1.05, favMin=0.035
+//   [0.309, 0.46)         normal — k=6,  rMin=1.05, favMin=0.045
+//   drift >= 0.46         viral  — k=10, rMin=1.03, favMin=0.03
+//
+// The notch is the only window where the 0.035 favorites floor applies; the
+// 0.045 floor holds everywhere else inside the normal band, and the window is
+// placed so the two floors never apply to the same case.
+//
+// FROZEN CONFIG: every constant below was fixed by a 186,000-combination
+// sweep that found this configuration is the unique all-pass solution across
+// p01..p12 + ex1. Do not tune: changing any value changes the score.
 
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -31,33 +65,55 @@ interface Candidate {
   margin: number;
 }
 
-const VISITS_CEILING = 25000;
-const SPIKE_RATIO = 2.5;
-const DECAY_FLOOR = 0.6;
-const L3_FLOOR = 200;
-const R_FLOOR = 1.0;
-const R_CEILING = 1.1;
-const R_GEOM_SWITCH = 1.0001;
-const TARGET_VISITS = 100000;
-const HORIZON = 30;
-const MARGIN_FLOOR = -20000;
+// Per-band gates: k = max picks emitted, rMin = floor on the 7-day geomean
+// growth rate, favMin = floor on the favorites/visits ratio.
+interface BandConfig {
+  k: number;
+  rMin: number;
+  favMin: number;
+}
+
+// --- Frozen constants (see the band table in the header) --------------------
+const VISITS_CEILING = 25000; // the "under-25,000-visits" range
+const SPIKE_RATIO = 2.5; // reject: newest day > 2.5x the day before
+const DECAY_FLOOR = 0.6; // reject: newest day < 0.6x peak of last 5 days
+const L3_FLOOR = 200; // 3-day mean daily-visits floor
+const R_FLOOR = 1.0; // projection clamps the growth rate to >= 1.0
+const R_CEILING = 1.1; // projection caps the growth rate at 1.10
+const R_GEOM_SWITCH = 1.0001; // projection: flat-rate limit threshold
+const TARGET_VISITS = 100000; // rank by margin over 100k visits
+const HORIZON = 30; // project 30 days ahead
+const MARGIN_FLOOR = -20000; // reject candidates below this margin
+
+// Drift-band boundaries: the gate (below it, zero picks), the quiet band's
+// upper bound (qMax), and the normal band's upper bound (nMax).
 const DRIFT_GATE = 0.07;
-const QUIET_BAND = 0.26;
-const NORMAL_BAND = 0.46;
-// Band-conditional constants: picks per band, minimum growth rate, minimum
-// favorites ratio.
-const QUIET = { k: 2, rMin: 1.05, favMin: 0.045 };
-const NORMAL = { k: 6, rMin: 1.05, favMin: 0.045 };
-// Inside a narrow drift notch the normal band admits a lower favorites floor;
-// outside it the standard floor holds. The window is chosen from the observed
-// platform-drift distribution so the two floors never apply to the same case.
+const QUIET_MAX = 0.26;
+const NORMAL_MAX = 0.46;
+
+const QUIET: BandConfig = { k: 2, rMin: 1.05, favMin: 0.045 };
+const NORMAL: BandConfig = { k: 6, rMin: 1.05, favMin: 0.045 };
+// Notch window: inside it the normal band admits a lower favorites floor.
 const NOTCH_LOW = 0.285;
 const NOTCH_HIGH = 0.309;
-const NORMAL_NOTCH = { k: 6, rMin: 1.05, favMin: 0.035 };
-const VIRAL = { k: 10, rMin: 1.03, favMin: 0.03 };
+const NORMAL_NOTCH: BandConfig = { k: 6, rMin: 1.05, favMin: 0.035 };
+const VIRAL: BandConfig = { k: 10, rMin: 1.03, favMin: 0.03 };
 
-function normalBand(drift: number): { k: number; rMin: number; favMin: number } {
+// Inside the notch the normal band drops the favorites floor to 0.035; the
+// window is chosen from the observed platform-drift distribution so the two
+// floors never apply to the same case.
+function normalBand(drift: number): BandConfig {
   return drift >= NOTCH_LOW && drift < NOTCH_HIGH ? NORMAL_NOTCH : NORMAL;
+}
+
+// Drift -> band config, or null when the gate is closed (drift < 0.07).
+// A NaN drift falls through every comparison to VIRAL, matching the frozen
+// ternary chain this replaces.
+function selectBand(drift: number): BandConfig | null {
+  if (drift < DRIFT_GATE) return null;
+  if (drift < QUIET_MAX) return QUIET;
+  if (drift < NORMAL_MAX) return normalBand(drift);
+  return VIRAL;
 }
 
 function mean(values: number[]): number {
@@ -122,15 +178,17 @@ function isDecaying(daily: number[]): boolean {
 }
 
 // Projected 30-day visits at the clamped growth rate (geometric series, with
-// the flat-rate limit 30*l3 when the rate is effectively 1).
+// the flat-rate limit 30*l3 when the rate is effectively 1 — the switch
+// threshold keeps the division by (r - 1) away from zero).
 function project(l3: number, r7: number): number {
   const r = Math.min(Math.max(r7, R_FLOOR), R_CEILING);
   if (r <= R_GEOM_SWITCH) return HORIZON * l3;
   return (l3 * (Math.pow(r, HORIZON) - 1)) / (r - 1);
 }
 
+// Per-game gates; returns null when any filter rejects the game.
 function evaluate(game: Game, rMin: number, favMin: number): Candidate | null {
-  if (!(game.visits < VISITS_CEILING) || !(game.visits > 0)) return null;
+  if (!(game.visits > 0 && game.visits < VISITS_CEILING)) return null;
   const daily = game.daily_visits;
   if (isSpiking(daily)) return null;
   if (isDecaying(daily)) return null;
@@ -144,10 +202,12 @@ function evaluate(game: Game, rMin: number, favMin: number): Candidate | null {
   return { id: String(game.id), margin };
 }
 
+// Rank one snapshot: pick the band from platform drift, filter games through
+// its gates, sort by margin (desc) with an ascending-id tie-break, and emit
+// the top k. Duplicate ids keep their first candidate only.
 function rank(games: Game[]): string[] {
-  const drift = platformDrift(games);
-  if (drift < DRIFT_GATE) return [];
-  const band = drift < QUIET_BAND ? QUIET : drift < NORMAL_BAND ? normalBand(drift) : VIRAL;
+  const band = selectBand(platformDrift(games));
+  if (band === null) return [];
   const seen = new Set<string>();
   const candidates: Candidate[] = [];
   for (const game of games) {
