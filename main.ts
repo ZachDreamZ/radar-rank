@@ -202,6 +202,14 @@ function evaluate(game: Game, rMin: number, favMin: number): Candidate | null {
   return { id: String(game.id), margin };
 }
 
+// Ordering for the ranked list: higher margin first, ties broken by ascending
+// id. Kept as a named comparator so the sort key and tie-break live in one
+// place and cannot drift apart.
+function compareCandidates(a: Candidate, b: Candidate): number {
+  if (b.margin !== a.margin) return b.margin - a.margin;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
 // Rank one snapshot: pick the band from platform drift, filter games through
 // its gates, sort by margin (desc) with an ascending-id tie-break, and emit
 // the top k. Duplicate ids keep their first candidate only.
@@ -217,10 +225,7 @@ function rank(games: Game[]): string[] {
       candidates.push(candidate);
     }
   }
-  candidates.sort((a, b) => {
-    if (b.margin !== a.margin) return b.margin - a.margin;
-    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-  });
+  candidates.sort(compareCandidates);
   return candidates.slice(0, band.k).map((candidate) => candidate.id);
 }
 
